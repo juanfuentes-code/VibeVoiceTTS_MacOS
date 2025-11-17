@@ -43,7 +43,40 @@ class VibeVoiceDemo:
     def __init__(self, model_path: str, device: str = "cuda", inference_steps: int = 5):
         """Initialize the VibeVoice demo with model loading."""
         self.model_path = model_path
-        self.device = device
+        # Select device with graceful fallback (CUDA → MPS → CPU)
+        requested_device = (device or "cpu").lower()
+        if requested_device == "cuda":
+            if torch.cuda.is_available():
+                self.device = "cuda"
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                print("⚠️ CUDA no está disponible. Usando MPS en su lugar.")
+                self.device = "mps"
+            else:
+                print("⚠️ CUDA no está disponible. Usando CPU en su lugar.")
+                self.device = "cpu"
+        elif requested_device == "mps":
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                self.device = "mps"
+            else:
+                print("⚠️ MPS no está disponible. Usando CPU en su lugar.")
+                self.device = "cpu"
+        elif requested_device in {"cpu", "auto"}:
+            # Simple auto-detección si se pide "auto"
+            if requested_device == "auto":
+                if torch.cuda.is_available():
+                    self.device = "cuda"
+                elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    self.device = "mps"
+                else:
+                    self.device = "cpu"
+            else:
+                self.device = "cpu"
+        else:
+            # Cualquier otro valor se trata como CPU
+            self.device = "cpu"
+
+        print(f"🖥️ Using device for VibeVoice demo: {self.device}")
+
         self.inference_steps = inference_steps
         self.is_generating = False  # Track generation state
         self.stop_generation = False  # Flag to stop generation
@@ -101,7 +134,13 @@ class VibeVoiceDemo:
             self.processor = VibeVoiceProcessor.from_pretrained(
                 self.model_path,
             )
-            
+
+            # Elegir tipo de dato según el dispositivo
+            if self.device in {"cuda", "mps"}:
+                torch_dtype = torch.bfloat16
+            else:
+                torch_dtype = torch.float32
+
             # Load model with user-selected attention implementation
             import platform
             if self.use_flash_attention:
@@ -116,10 +155,10 @@ class VibeVoiceDemo:
                 print("🪟 Windows detected: Flash Attention 2 not available, falling back to SDPA")
             
             try:
+                # Cargar siempre en un solo dispositivo, sin device_map CUDA
                 self.model = VibeVoiceForConditionalGenerationInference.from_pretrained(
                     self.model_path,
-                    torch_dtype=torch.bfloat16,
-                    device_map='cuda',
+                    torch_dtype=torch_dtype,
                     attn_implementation=attn_implementation
                 )
             except Exception as e:
@@ -128,14 +167,18 @@ class VibeVoiceDemo:
                     print("🔄 Falling back to SDPA attention implementation...")
                     self.model = VibeVoiceForConditionalGenerationInference.from_pretrained(
                         self.model_path,
-                        torch_dtype=torch.bfloat16,
-                        device_map='cuda',
+                        torch_dtype=torch_dtype,
                         attn_implementation='sdpa'
                     )
                 else:
                     print(f"❌ Error loading model: {type(e).__name__}: {e}")
                     print(traceback.format_exc())
                     raise e
+
+            # Mover el modelo al dispositivo elegido
+            if self.device in {"cuda", "mps"}:
+                self.model.to(self.device)
+
             self.model.eval()
             
             # Use SDE solver by default
@@ -551,6 +594,12 @@ class VibeVoiceDemo:
                 return_tensors="pt",
                 return_attention_mask=True,
             )
+            # Mover entradas al mismo dispositivo que el modelo si procede
+            if self.model is not None and hasattr(self, "device") and self.device in {"cuda", "mps"}:
+                inputs = {
+                    k: v.to(self.device) if torch.is_tensor(v) else v
+                    for k, v in inputs.items()
+                }
             
             # Create audio streamer
             audio_streamer = AudioStreamer(
@@ -1934,8 +1983,8 @@ def parse_args():
     parser.add_argument(
         "--device",
         type=str,
-        default="cuda" if torch.cuda.is_available() else "cpu",
-        help="Device for inference",
+        default="auto",
+        help="Device for inference: auto, cpu, mps, or cuda",
     )
     parser.add_argument(
         "--inference_steps",

@@ -167,8 +167,8 @@ def parse_args():
     parser.add_argument(
         "--device",
         type=str,
-        default="cuda" if torch.cuda.is_available() else "cpu",
-        help="Device for tensor tests",
+        default="auto",
+        help="Device for inference: auto, cpu, mps, or cuda",
     )
     parser.add_argument(
         "--cfg_scale",
@@ -245,13 +245,49 @@ def main():
     print(f"Loading processor & model from {args.model_path}")
     processor = VibeVoiceProcessor.from_pretrained(args.model_path)
 
-    # Load model
+    # Seleccionar dispositivo con caídas seguras
+    requested_device = (args.device or "cpu").lower()
+    if requested_device == "cuda":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            print("⚠️ CUDA no está disponible. Usando MPS en su lugar.")
+            device = "mps"
+        else:
+            print("⚠️ CUDA no está disponible. Usando CPU en su lugar.")
+            device = "cpu"
+    elif requested_device == "mps":
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            print("⚠️ MPS no está disponible. Usando CPU en su lugar.")
+            device = "cpu"
+    elif requested_device in {"cpu", "auto"}:
+        if requested_device == "auto":
+            if torch.cuda.is_available():
+                device = "cuda"
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                device = "cpu"
+        else:
+            device = "cpu"
+    else:
+        device = "cpu"
+
+    print(f"🖥️ Using device for inference: {device}")
+
+    if device in {"cuda", "mps"}:
+        torch_dtype = torch.bfloat16
+    else:
+        torch_dtype = torch.float32
+
+    # Load model sin device_map CUDA
     try:
         model = VibeVoiceForConditionalGenerationInference.from_pretrained(
             args.model_path,
-            torch_dtype=torch.bfloat16,
-            device_map='cuda',
-            attn_implementation='flash_attention_2' # flash_attention_2 is recommended
+            torch_dtype=torch_dtype,
+            attn_implementation='flash_attention_2'  # flash_attention_2 is recommended
         )
     except Exception as e:
         print(f"[ERROR] : {type(e).__name__}: {e}")
@@ -259,11 +295,12 @@ def main():
         print("Error loading the model. Trying to use SDPA. However, note that only flash_attention_2 has been fully tested, and using SDPA may result in lower audio quality.")
         model = VibeVoiceForConditionalGenerationInference.from_pretrained(
             args.model_path,
-            torch_dtype=torch.bfloat16,
-            device_map='cuda',
+            torch_dtype=torch_dtype,
             attn_implementation='sdpa'
         )
 
+    # Mover modelo al dispositivo elegido (incluye CPU/MPS)
+    model.to(device)
     model.eval()
     model.set_ddpm_inference_steps(num_steps=10)
 
@@ -278,6 +315,12 @@ def main():
         return_tensors="pt",
         return_attention_mask=True,
     )
+    # Mover entradas al dispositivo del modelo si es necesario
+    if device in {"cuda", "mps"}:
+        inputs = {
+            k: v.to(device) if torch.is_tensor(v) else v
+            for k, v in inputs.items()
+        }
     print(f"Starting generation with cfg_scale: {args.cfg_scale}")
 
     # Generate audio
